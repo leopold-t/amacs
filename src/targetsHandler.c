@@ -60,6 +60,7 @@
 #define HIT_DELAY_200 40
 #define HIT_DELAY_250 50
 #define HIT_DELAY_300 60
+#define MISS_NO_TARGET_DELAY_TICKS 50
 
 #define DEMO_TARGET_LIMIT 10
 #define TARGET_RESPAWN_AFTER_KILLS 4
@@ -1259,13 +1260,16 @@ void TargetsHandler_SetPaused(BOOL paused) {
 /* Record Fire shot marker: use the same per-distance ballistic corrections as
  * CheckSeriesHit(). With two targets, choose the active target whose visible
  * rectangle is nearest to the corrected impact (without changing scoring).
- * The coordinates may be off-screen; the renderer clips the marker. */
-void TargetsHandler_GetShotImpact(WORD x, WORD y, WORD sightOffsetX,
-                                  WORD sightOffsetY, WORD *outX, WORD *outY) {
+ * The coordinates may be off-screen; the renderer clips the marker.
+ * Return the selected target's existing audio delay for a MISS as well.
+ * With no exposed target, use one second as the fallback speech delay. */
+UWORD TargetsHandler_GetShotImpact(WORD x, WORD y, WORD sightOffsetX,
+                                   WORD sightOffsetY, WORD *outX, WORD *outY) {
     TargetSeries *series[6] = {&gSeries050, &gSeries100, &gSeries150,
                                &gSeries200, &gSeries250, &gSeries300};
     LONG bestDistance = 0x7FFFFFFFL;
     WORD bestX = x, bestY = y;
+    UWORD delayTicks = MISS_NO_TARGET_DELAY_TICKS;
     UWORD i;
     for (i = 0; i < 6; ++i) {
         WORD left, top, width, height, bx, by;
@@ -1287,10 +1291,12 @@ void TargetsHandler_GetShotImpact(WORD x, WORD y, WORD sightOffsetX,
             bestDistance = distance;
             bestX = bx;
             bestY = by;
+            delayTicks = series[i]->hitDelayTicks;
         }
     }
     if (outX) *outX = bestX;
     if (outY) *outY = bestY;
+    return delayTicks;
 }
 
 BOOL TargetsHandler_CheckHit(WORD x, WORD y, WORD sightOffsetX, WORD sightOffsetY,

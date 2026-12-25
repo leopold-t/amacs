@@ -179,19 +179,30 @@ static BOOL gSpeechUnacceptableInited = FALSE;
 static BOOL gSpeechVoiceInited = FALSE;
 static BOOL gDrumsVoiceInited = FALSE;
 static BOOL gSpeechLoopEnabled = FALSE;
-static BOOL gHitPending = FALSE;
-static UBYTE gHitPendingVolume = HIT_VOLUME;
+/* A compact, non-DMA queue. The target SFX is scheduled independently of
+ * CH3, but the narrator consumes results in the original shot order.
+ * 32 slots cover even a full 30-round magazine without a voice completing. */
+#define SHOT_AUDIO_QUEUE_SIZE 32
+typedef struct ShotAudioEvent {
+    struct DateStamp due;
+    UBYTE volume;
+    BOOL hit;
+    BOOL hitSoundPending;
+} ShotAudioEvent;
+
+static ShotAudioEvent gShotAudioQueue[SHOT_AUDIO_QUEUE_SIZE];
+static UWORD gShotAudioCount = 0;
+static UWORD gPendingHitCount = 0;
 static BOOL gSoundPaused = FALSE;
-static struct DateStamp gHitDueStamp;
 static struct DateStamp gPauseStamp;
 static SoundError gLastError = SOUND_OK;
 
 static void ResetState(void) {
     gSoundInited = FALSE;
-    gHitPending = FALSE;
+    gShotAudioCount = 0;
+    gPendingHitCount = 0;
     gTimeoutBeepPlaying = FALSE;
     gTimeoutBeepStage = 0;
-    gHitPendingVolume = HIT_VOLUME;
     gSoundPaused = FALSE;
     gShotVoice.playing = FALSE;
     gHitVoice.playing = FALSE;
@@ -203,9 +214,6 @@ static void ResetState(void) {
     gWindLastVolume = 255;
     gWindCyclesCompleted = 0;
     gWindCyclesUntilBird = 1;
-    gHitDueStamp.ds_Days = 0;
-    gHitDueStamp.ds_Minute = 0;
-    gHitDueStamp.ds_Tick = 0;
     gPauseStamp.ds_Days = 0;
     gPauseStamp.ds_Minute = 0;
     gPauseStamp.ds_Tick = 0;
@@ -454,6 +462,8 @@ static void AddTicksToDateStamp(struct DateStamp *stamp, UWORD ticks) {
     totalTicks = (LONG)stamp->ds_Tick + (LONG)ticks;
     stamp->ds_Minute += totalTicks / 3000;
     stamp->ds_Tick = totalTicks % 3000;
+    stamp->ds_Days += stamp->ds_Minute / (24L * 60L);
+    stamp->ds_Minute %= 24L * 60L;
 }
 
 static LONG CompareDateStamp(const struct DateStamp *a, const struct DateStamp *b) {
@@ -898,37 +908,6 @@ BOOL Sound_InitSpeechHit(void) {
     return TRUE;
 }
 
-void Sound_PlaySpeechHit(void) {
-    if (!gSpeechHitInited) {
-        if (!Sound_InitSpeechHit()) {
-            return;
-        }
-    }
-
-    if (!gSpeechHitAvailable || !gSpeechHit.data || gSpeechHit.length == 0 || !gSpeechVoiceInited) {
-        return;
-    }
-
-    ReapVoice(&gSpeechVoice);
-
-    if (gSpeechReloadPlaying) {
-        if (gSpeechVoice.playing) {
-            /* Reload speech has priority once it has started.  Do not cut it
-             * with Speech_Hit; this rare hit cue is intentionally skipped.
-             */
-            return;
-        }
-
-        gSpeechReloadPlaying = FALSE;
-    }
-
-    if (gSpeechVoice.playing) {
-        StopVoice(&gSpeechVoice);
-    }
-
-    StartVoiceSample(&gSpeechVoice, &gSpeechHit, SOUND_22KHZ_PERIOD, 64, 1);
-}
-
 void Sound_StopSpeechHit(BOOL fadeOut) {
     (void)fadeOut;
 
@@ -984,36 +963,6 @@ BOOL Sound_InitSpeechMiss(void) {
     gSpeechMissInited = TRUE;
     gLastError = SOUND_OK;
     return TRUE;
-}
-
-void Sound_PlaySpeechMiss(void) {
-    if (!gSpeechMissInited) {
-        if (!Sound_InitSpeechMiss()) {
-            return;
-        }
-    }
-
-    if (!gSpeechMissAvailable || !gSpeechMiss.data || gSpeechMiss.length == 0 ||
-        !gSpeechVoiceInited) {
-        return;
-    }
-
-    ReapVoice(&gSpeechVoice);
-
-    if (gSpeechReloadPlaying) {
-        if (gSpeechVoice.playing) {
-            /* Reload speech has priority once it has started. */
-            return;
-        }
-        gSpeechReloadPlaying = FALSE;
-    }
-
-    if (gSpeechVoice.playing) {
-        StopVoice(&gSpeechVoice);
-    }
-
-    /* 11028 bytes / 0.500 s ~= 22.056 kHz, matching the other speech cues. */
-    StartVoiceSample(&gSpeechVoice, &gSpeechMiss, SOUND_22KHZ_PERIOD, 64, 1);
 }
 
 void Sound_StopSpeechMiss(BOOL fadeOut) {
@@ -1744,6 +1693,101 @@ void Sound_Shutdown(void) {
     gLastError = SOUND_OK;
 }
 
+/* No disk access, blocking delay or additional Paula channels are required.
+ * The queue contains metadata only; the samples are already preloaded. */
+static void UpdateShotAudio(const struct DateStamp *now) {
+    UWORD i;
+    ShotAudioEvent *nextHit = NULL;
+
+    if (!gShotAudioCount) {
+        return;
+    }
+
+    /* Play due metallic hit SFX on CH1 independently of the narrator.
+     * If two delayed hits become due together, let the first sample finish.
+     * A timeout tone remains lower priority than a hit. */
+    if (gPendingHitCount && (!gHitVoice.playing || gTimeoutBeepPlaying)) {
+        for (i = 0; i < gShotAudioCount; ++i) {
+            ShotAudioEvent *event = &gShotAudioQueue[i];
+            if (event->hitSoundPending && CompareDateStamp(now, &event->due) >= 0 &&
+                (!nextHit || CompareDateStamp(&event->due, &nextHit->due) < 0)) {
+                nextHit = event;
+            }
+        }
+        if (nextHit) {
+            if (gTimeoutBeepPlaying) {
+                StopVoice(&gHitVoice);
+                gTimeoutBeepPlaying = FALSE;
+            }
+            StartVoiceSample(&gHitVoice, &gHit, SOUND_11KHZ_PERIOD,
+                             nextHit->volume, HIT_CYCLES);
+            nextHit->hitSoundPending = FALSE;
+            --gPendingHitCount;
+        }
+    }
+
+    if (gSpeechVoiceInited) {
+        ReapVoice(&gSpeechVoice);
+        if (!gSpeechVoice.playing) {
+            gSpeechReloadPlaying = FALSE;
+        }
+    }
+
+    /* Wait for the preceding speech I/O to finish, rather than estimating
+     * its duration. Keep the shot order even when a nearer shot is due
+     * before an earlier, more distant one. */
+    while (gShotAudioCount) {
+        ShotAudioEvent *event = &gShotAudioQueue[0];
+        Sample *sample = event->hit ? &gSpeechHit : &gSpeechMiss;
+        BOOL available = gSpeechVoiceInited &&
+            (event->hit ? gSpeechHitAvailable : gSpeechMissAvailable) &&
+            sample->data && sample->length;
+
+        if (event->hitSoundPending || CompareDateStamp(now, &event->due) < 0) {
+            return;
+        }
+        if (available && gSpeechVoice.playing) {
+            return;
+        }
+
+        --gShotAudioCount;
+        if (gShotAudioCount) {
+            memmove(&gShotAudioQueue[0], &gShotAudioQueue[1],
+                    gShotAudioCount * sizeof(gShotAudioQueue[0]));
+        }
+
+        if (available) {
+            StartVoiceSample(&gSpeechVoice, sample, SOUND_22KHZ_PERIOD, 64, 1);
+            return;
+        }
+    }
+}
+
+static void QueueShotAudio(BOOL hit, UWORD delayTicks, UBYTE volume) {
+    ShotAudioEvent *event;
+    struct DateStamp now;
+
+    if (!gSoundInited || gSoundPaused || gShotAudioCount >= SHOT_AUDIO_QUEUE_SIZE) {
+        return;
+    }
+
+    DateStamp(&now);
+    event = &gShotAudioQueue[gShotAudioCount++];
+    event->due = now;
+    AddTicksToDateStamp(&event->due, delayTicks);
+    event->volume = volume;
+    event->hit = hit;
+    event->hitSoundPending = hit;
+    if (hit) {
+        ++gPendingHitCount;
+    }
+
+    if (!delayTicks) {
+        ReapVoice(&gHitVoice);
+        UpdateShotAudio(&now);
+    }
+}
+
 void Sound_Update(void) {
     struct DateStamp now;
 
@@ -1754,9 +1798,6 @@ void Sound_Update(void) {
             StartVoiceSample(&gDrumsVoice, &gSpeechLoop, SOUND_11KHZ_PERIOD, 48,
                              LOOP_FOREVER_CYCLES);
         }
-    }
-
-    if (gSpeechVoiceInited) {
     }
 
     if (gBirdAmbientInited && gBirdAmbientAvailable && gTitleVoice.io) {
@@ -1795,23 +1836,10 @@ void Sound_Update(void) {
         }
     }
 
-    if (!gHitPending) {
-        return;
+    if (gShotAudioCount) {
+        DateStamp(&now);
+        UpdateShotAudio(&now);
     }
-
-    DateStamp(&now);
-    if (CompareDateStamp(&now, &gHitDueStamp) < 0) {
-        return;
-    }
-
-    if (gHitVoice.playing) {
-        StopVoice(&gHitVoice);
-    }
-
-    gHitPending = FALSE;
-    gTimeoutBeepPlaying = FALSE;
-    StartVoiceSample(&gHitVoice, &gHit, SOUND_11KHZ_PERIOD, gHitPendingVolume, HIT_CYCLES);
-    Sound_PlaySpeechHit();
 }
 
 void Sound_SetPaused(BOOL paused) {
@@ -1848,8 +1876,11 @@ void Sound_SetPaused(BOOL paused) {
         delta.ds_Days--;
     }
 
-    if (gHitPending) {
-        AddDateStampDelta(&gHitDueStamp, &delta);
+    {
+        UWORD i;
+        for (i = 0; i < gShotAudioCount; ++i) {
+            AddDateStampDelta(&gShotAudioQueue[i].due, &delta);
+        }
     }
     if (gTimeoutBeepPlaying) {
         AddDateStampDelta(&gTimeoutBeepStamp, &delta);
@@ -1886,7 +1917,7 @@ void Sound_PlayReplayShot(void) {
 
 void Sound_PlayTargetTimeout(void) {
     if (!gSoundInited || gSoundPaused || !gHitVoice.io ||
-        !gTimeoutBeep.data || gHitPending) {
+        !gTimeoutBeep.data || gPendingHitCount) {
         return; /* A target hit takes priority over the timeout cue. */
     }
     ReapVoice(&gHitVoice);
@@ -1901,34 +1932,30 @@ void Sound_PlayTargetTimeout(void) {
 }
 
 void Sound_PlayHit(UWORD delayTicks, UBYTE volume) {
-    struct DateStamp now;
-
     if (volume > HIT_VOLUME) {
         volume = HIT_VOLUME;
     }
 
-    if (!gSoundInited || !gHitVoice.io || !gHit.data || gHit.length == 0) {
+    if (!gSoundInited || gSoundPaused || !gHitVoice.io ||
+        !gHit.data || gHit.length == 0) {
         return;
     }
 
-    ReapVoice(&gHitVoice);
-    gTimeoutBeepPlaying = FALSE;
-
-    if (gHitVoice.playing) {
+    if (gTimeoutBeepPlaying) {
         StopVoice(&gHitVoice);
+        gTimeoutBeepPlaying = FALSE;
     }
 
-    DateStamp(&now);
-    gHitDueStamp = now;
-    AddTicksToDateStamp(&gHitDueStamp, delayTicks);
-    gHitPendingVolume = volume;
-    gHitPending = TRUE;
+    QueueShotAudio(TRUE, delayTicks, volume);
+}
 
-    if (delayTicks == 0) {
-        gHitPending = FALSE;
-        StartVoiceSample(&gHitVoice, &gHit, SOUND_11KHZ_PERIOD, volume, HIT_CYCLES);
-        Sound_PlaySpeechHit();
+void Sound_PlaySpeechMiss(UWORD delayTicks) {
+    if (!gSpeechMissAvailable || !gSpeechVoiceInited) {
+        return;
     }
+
+    /* Only the narrator: misses never play the metallic hit SFX. */
+    QueueShotAudio(FALSE, delayTicks, 0);
 }
 
 void Sound_FullShutdown(void) {

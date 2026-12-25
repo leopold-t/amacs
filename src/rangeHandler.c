@@ -2107,6 +2107,9 @@ BOOL RunRangeWithFrontSight(BOOL useDBuf, RangeSummaryData *outSummary) {
     /* Sound_Shutdown() releases reload samples after every range.
      * Reload them for every level, not only the first Performance screen. */
     Sound_InitReloadSfx();
+    /* Normally preloaded on the Performance page; also cover direct entry. */
+    Sound_InitSpeechHit();
+    Sound_InitSpeechMiss();
 
     /* Ensure a clean session state even when coming back from a previous run */
     TargetsHandler_Reset();
@@ -2692,13 +2695,11 @@ BOOL RunRangeWithFrontSight(BOOL useDBuf, RangeSummaryData *outSummary) {
                         replayEndSoundPlayed = FALSE;
                     }
                     TargetsHandler_ClearFeedbackHit();
-                    if (LevelManager_GetMode() == LEVEL_MANAGER_MODE_LEVEL5 ||
-                        LevelManager_GetMode() == LEVEL_MANAGER_MODE_LEVEL6 ||
-                        LevelManager_GetMode() == LEVEL_MANAGER_MODE_LEVEL3 ||
-                        LevelManager_GetMode() == LEVEL_MANAGER_MODE_LEVEL4) {
-                        TargetsHandler_GetShotImpact(aimX, aimY, sightOffsetX, sightOffsetY,
-                                                     &shotMarkerX, &shotMarkerY);
-                    }
+                    /* Capture the visible target's delay before hit scoring
+                     * can hide it. CheckHit overwrites it on a successful shot;
+                     * a miss uses the delay of the nearest exposed target. */
+                    hitDelayTicks = TargetsHandler_GetShotImpact(aimX, aimY,
+                        sightOffsetX, sightOffsetY, &shotMarkerX, &shotMarkerY);
                     if (TargetsHandler_CheckHit(aimX, aimY, sightOffsetX, sightOffsetY,
                                                 &hitDelayTicks, &hitScore, &hitVolume)) {
                         RegisterHit();
@@ -2716,7 +2717,7 @@ BOOL RunRangeWithFrontSight(BOOL useDBuf, RangeSummaryData *outSummary) {
                         lastShotHit = FALSE;
                         lastShotScore = SCORE_MISS;
                         resultFlashColor = SCORE_FLASH_MISS_COLOR;
-                        Sound_PlaySpeechMiss();
+                        Sound_PlaySpeechMiss(hitDelayTicks);
                     }
 
                     /* Record Fire: L5 shows every impact; L6 shows misses only.
